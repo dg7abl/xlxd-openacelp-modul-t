@@ -1,0 +1,485 @@
+diff --git a/src/cgatekeeper.cpp b/src/cgatekeeper.cpp
+--- a/src/cgatekeeper.cpp
++++ b/src/cgatekeeper.cpp
+@@ -104,6 +104,7 @@
+         case PROTOCOL_DMRMMDVM:
+         case PROTOCOL_YSF:
+         case PROTOCOL_G3:
++        case PROTOCOL_OPENACELP:
+         case PROTOCOL_IMRS:
+         case PROTOCOL_M17:
+             // check IP & callsign listed OK
+@@ -178,6 +179,7 @@
+         case PROTOCOL_DMRMMDVM:
+         case PROTOCOL_YSF:
+         case PROTOCOL_G3:
++        case PROTOCOL_OPENACELP:
+         case PROTOCOL_IMRS:
+         case PROTOCOL_M17:
+         case PROTOCOL_NXDN:
+diff --git a/src/copenacelpprotocol.cpp b/src/copenacelpprotocol.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/copenacelpprotocol.cpp
+@@ -0,0 +1,244 @@
++#include "main.h"
++#include "creflector.h"
++#include "cgatekeeper.h"
++#include "copenacelpprotocol.h"
++
++namespace
++{
++constexpr char Module = 'T';
++constexpr uint16 Port = 17030;
++constexpr unsigned MaxParticipants = 16;
++constexpr int FrameBytes = 18;
++
++enum Message : uint8
++{
++    Join = 1, Joined, Start, Started, Voice, End, Busy
++};
++
++// Wire header: OA, version 1, module T, message type.
++CBuffer MakeMessage(Message type)
++{
++    const uint8 bytes[] = {'O', 'A', 1, Module, type};
++    return CBuffer(bytes, sizeof(bytes));
++}
++
++class OpenAcelpClient : public CClient
++{
++public:
++    OpenAcelpClient(const CCallsign &call, const CIp &ip) : CClient(call, ip, Module) {}
++    int GetProtocol() const override { return PROTOCOL_OPENACELP; }
++    const char *GetProtocolName() const override { return "OpenACELP"; }
++};
++
++class OpenAcelpFrame : public CPacket
++{
++public:
++    OpenAcelpFrame(uint16 id, const CIp &from, const CBuffer &data)
++        : CPacket(id, static_cast<uint8>(0)), sender(from), bytes(data)
++    {
++        SetOpenAcelp();
++    }
++    CPacket *Duplicate() const override { return new OpenAcelpFrame(*this); }
++
++    const CIp sender;
++    const CBuffer bytes;
++};
++}
++
++bool COpenAcelpProtocol::Init()
++{
++    if (!g_Reflector.IsValidModule(Module) || !m_Socket.Open(Port))
++    {
++        std::cerr << "OpenACELP disabled: module T or UDP port 17030 unavailable" << std::endl;
++        return true;
++    }
++
++    return CProtocol::Init();
++}
++
++void COpenAcelpProtocol::Task()
++{
++    CBuffer buffer;
++    CIp ip;
++    if (m_Socket.Receive(&buffer, &ip, 20) > 0)
++        Receive(buffer, ip);
++    if (m_Stream && !m_Ending && m_LastVoice.DurationSinceNow() >= 1.0)
++        EndTransmission();
++    if (m_Ending)
++    {
++        m_Stream->Lock();
++        const bool drained = m_Stream->GetOwnerClient() != m_Sender || m_Stream->empty();
++        m_Stream->Unlock();
++        if (drained)
++        {
++            g_Reflector.CloseStream(m_Stream, m_Sender);
++            m_Stream = nullptr;
++            m_Sender = nullptr;
++            m_Ending = false;
++        }
++    }
++    ExpireParticipants();
++    HandleQueue();
++}
++
++void COpenAcelpProtocol::Receive(const CBuffer &buffer, const CIp &ip)
++{
++    if (buffer.size() < 5 || buffer[0] != 'O' || buffer[1] != 'A' ||
++        buffer[2] != 1 || buffer[3] != Module)
++        return;
++
++    Participant *participant = nullptr;
++    for (auto &entry : m_Participants)
++    {
++        if (entry.client->GetIp() == ip)
++        {
++            participant = &entry;
++            break;
++        }
++    }
++
++    if (buffer[4] == Join && buffer.size() == 13)
++    {
++        char name[9] = {};
++        for (int i = 0; i < 8; ++i)
++        {
++            const uint8 c = buffer[i + 5];
++            if (!(IsLetter(c) || IsNumber(c) || c == ' '))
++                return;
++            name[i] = c;
++        }
++        CCallsign call(name);
++        if (!call.IsValid() ||
++            !g_GateKeeper.MayLink(call, ip, PROTOCOL_OPENACELP) ||
++            !g_GateKeeper.MayTransmit(call, ip, PROTOCOL_OPENACELP, Module))
++            return;
++
++        if (participant)
++        {
++            if (!(participant->client->GetCallsign() == call))
++                return;
++            participant->lastSeen.Now();
++        }
++        else
++        {
++            if (m_Participants.size() >= MaxParticipants)
++                return;
++            auto client = new OpenAcelpClient(call, ip);
++            auto clients = g_Reflector.GetClients();
++            if (clients->FindClient(ip))
++            {
++                g_Reflector.ReleaseClients();
++                delete client;
++                return;
++            }
++            clients->AddClient(client);
++            g_Reflector.ReleaseClients();
++            m_Participants.push_back({client, CTimePoint()});
++            m_Participants.back().lastSeen.Now();
++        }
++        m_Socket.Send(MakeMessage(Joined), ip);
++        return;
++    }
++
++    if (!participant)
++        return;
++
++    if (m_Ending)
++        return;
++
++    CClient *client = participant->client;
++    if (buffer[4] == Start && buffer.size() == 5)
++    {
++        if (!m_Stream && g_GateKeeper.MayTransmit(client->GetCallsign(), ip, PROTOCOL_OPENACELP, Module))
++        {
++            if (++m_StreamId == 0)
++                ++m_StreamId;
++            CCallsign reflector = g_Reflector.GetCallsign();
++            reflector.SetModule(Module);
++            auto header = new CDvHeaderPacket(client->GetCallsign(), CCallsign("CQCQCQ"),
++                                              client->GetCallsign(), reflector, m_StreamId, 0);
++            header->SetOpenAcelp();
++            g_Reflector.GetClients();
++            m_Stream = g_Reflector.OpenStream(header, client);
++            g_Reflector.ReleaseClients();
++            if (m_Stream)
++            {
++                m_Sender = client;
++                m_LastVoice.Now();
++            }
++            else
++                delete header;
++        }
++        m_Socket.Send(MakeMessage(m_Sender == client ? Started : Busy), ip);
++        return;
++    }
++
++    if (m_Sender != client)
++        return;
++
++    if (buffer[4] == Voice && buffer.size() == 7 + FrameBytes)
++    {
++        m_LastVoice.Now();
++        m_Stream->Lock();
++        if (m_Stream->GetOwnerClient() == client)
++            m_Stream->Push(new OpenAcelpFrame(m_StreamId, ip, buffer));
++        m_Stream->Unlock();
++    }
++    else if (buffer[4] == End && buffer.size() == 5)
++        EndTransmission();
++}
++
++void COpenAcelpProtocol::EndTransmission()
++{
++    m_Stream->Lock();
++    if (m_Stream->GetOwnerClient() == m_Sender)
++        m_Stream->Push(new OpenAcelpFrame(m_StreamId, m_Sender->GetIp(), MakeMessage(End)));
++    m_Stream->Unlock();
++    m_Ending = true;
++}
++
++void COpenAcelpProtocol::ExpireParticipants()
++{
++    auto entry = m_Participants.begin();
++    while (entry != m_Participants.end())
++    {
++        if (entry->client != m_Sender && entry->lastSeen.DurationSinceNow() >= 30.0)
++        {
++            g_Reflector.GetClients()->RemoveClient(entry->client);
++            g_Reflector.ReleaseClients();
++            entry = m_Participants.erase(entry);
++        }
++        else
++            ++entry;
++    }
++}
++
++void COpenAcelpProtocol::HandleQueue()
++{
++    // Drain in routing order, keeping the socket work outside the queue lock.
++    for (;;)
++    {
++        auto queue = GetQueue();
++        CPacket *packet = nullptr;
++        if (!queue->empty())
++        {
++            packet = queue->front();
++            queue->pop();
++        }
++        ReleaseQueue();
++
++        if (!packet)
++            return;
++
++        if (auto frame = dynamic_cast<OpenAcelpFrame *>(packet))
++        {
++            for (const auto &entry : m_Participants)
++            {
++                const CIp &ip = entry.client->GetIp();
++                if (!(frame->sender == ip))
++                    m_Socket.SendVoice(frame->bytes, ip);
++            }
++        }
++        delete packet;
++    }
++}
+diff --git a/src/copenacelpprotocol.h b/src/copenacelpprotocol.h
+new file mode 100644
+--- /dev/null
++++ b/src/copenacelpprotocol.h
+@@ -0,0 +1,33 @@
++#ifndef copenacelpprotocol_h
++#define copenacelpprotocol_h
++
++#include "cprotocol.h"
++
++class COpenAcelpProtocol : public CProtocol
++{
++public:
++    bool Init() override;
++    void Task() override;
++    bool IsOpenAcelp() const override { return true; }
++
++private:
++    struct Participant
++    {
++        CClient *client;
++        CTimePoint lastSeen;
++    };
++
++    void Receive(const CBuffer &, const CIp &);
++    void HandleQueue() override;
++    void ExpireParticipants();
++    void EndTransmission();
++
++    std::vector<Participant> m_Participants;
++    CPacketStream *m_Stream = nullptr;
++    CClient *m_Sender = nullptr;
++    CTimePoint m_LastVoice;
++    bool m_Ending = false;
++    uint16 m_StreamId = 0;
++};
++
++#endif
+diff --git a/src/cpacket.h b/src/cpacket.h
+--- a/src/cpacket.h
++++ b/src/cpacket.h
+@@ -53,6 +53,8 @@
+     virtual CPacket *Duplicate(void) const;
+     
+     // identity
++    bool IsOpenAcelp() const                       { return m_OpenAcelp; }
++    void SetOpenAcelp()                            { m_OpenAcelp = true; }
+     virtual bool IsDvHeader(void) const             { return false; }
+     virtual bool IsDvFrame(void) const              { return false; }
+     virtual bool IsLastPacket(void) const           { return false; }
+@@ -83,6 +85,7 @@
+     
+ protected:
+     // common
++    bool    m_OpenAcelp = false;
+     uint16  m_uiStreamId;
+     uint8   m_uiModuleId;
+     uint8   m_uiOriginId;
+diff --git a/src/cprotocol.h b/src/cprotocol.h
+--- a/src/cprotocol.h
++++ b/src/cprotocol.h
+@@ -83,6 +83,7 @@
+     virtual void Close(void);
+     
+     // queue
++    virtual bool IsOpenAcelp() const { return false; }
+     CPacketQueue *GetQueue(void)        { m_Queue.Lock(); return &m_Queue; }
+     void ReleaseQueue(void)             { m_Queue.Unlock(); m_QueueCondVar.notify_one(); }
+ 
+diff --git a/src/cprotocols.cpp b/src/cprotocols.cpp
+--- a/src/cprotocols.cpp
++++ b/src/cprotocols.cpp
+@@ -36,6 +36,7 @@
+ #include "cnxdnprotocol.h"
+ #include "cp25protocol.h"
+ #include "cprotocols.h"
++#include "copenacelpprotocol.h"
+ 
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+@@ -132,6 +133,10 @@
+         delete m_Protocols[11];
+         m_Protocols[11] = new CP25Protocol;
+         ok &= m_Protocols[11]->Init();
++
++        delete m_Protocols[12];
++        m_Protocols[12] = new COpenAcelpProtocol;
++        ok &= m_Protocols[12]->Init();
+     }
+     m_Mutex.unlock();
+    
+diff --git a/src/creflector.cpp b/src/creflector.cpp
+--- a/src/creflector.cpp
++++ b/src/creflector.cpp
+@@ -375,7 +375,7 @@
+     return retStream;
+ }
+ 
+-bool CReflector::CloseStream(CPacketStream *stream)
++bool CReflector::CloseStream(CPacketStream *stream, const CClient *expectedOwner)
+ {
+     //
+     if ( stream == NULL )
+@@ -396,6 +396,18 @@
+     if ( !stream->TryBeginClose() )
+     {
+         return false;
++    }
++
++    if (expectedOwner)
++    {
++        stream->Lock();
++        const bool sameOwner = stream->GetOwnerClient() == expectedOwner;
++        stream->Unlock();
++        if (!sameOwner)
++        {
++            stream->EndClose();
++            return false;
++        }
+     }
+ 
+     // Wait for the transcoder pipeline to drain before closing.
+@@ -464,6 +476,7 @@
+     CCallsign   userCallsign;
+     uint32_t    packetCount = 0;
+     bool        clientIsPeer = false;
++    bool        clientIsOpenAcelp = false;
+     if ( client != NULL )
+     {
+         hadClient = true;
+@@ -471,6 +484,7 @@
+         userCallsign = stream->GetUserCallsign();
+         packetCount = stream->GetPacketCount();
+         clientIsPeer = client->IsPeer();
++        clientIsOpenAcelp = client->GetProtocol() == PROTOCOL_OPENACELP;
+ 
+         // client no longer a master
+         client->NotAMaster();
+@@ -501,12 +515,16 @@
+     bool shouldDisconnect = false;
+     if ( hadClient )
+     {
+-        shouldDisconnect = g_GateKeeper.ReportStreamClose(
+-            module,
+-            userCallsign,
+-            packetCount,
+-            clientIsPeer
+-        );
++        // OpenACELP traffic stays local to this handler and never enters interlink.
++        if (!clientIsOpenAcelp)
++        {
++            shouldDisconnect = g_GateKeeper.ReportStreamClose(
++                module,
++                userCallsign,
++                packetCount,
++                clientIsPeer
++            );
++        }
+ 
+         g_Reflector.OnStreamClose(userCallsign);
+ 
+@@ -782,11 +800,11 @@
+             // iterate on all protocols
+             for ( int i = 0; i < This->m_Protocols.Size(); i++ )
+             {
+-                // duplicate packet
++                CProtocol *protocol = This->m_Protocols.GetProtocol(i);
++                if (packet->IsOpenAcelp() != protocol->IsOpenAcelp())
++                    continue;
++
+                 CPacket *packetClone = packet->Duplicate();
+-
+-                // get protocol
+-                CProtocol *protocol = This->m_Protocols.GetProtocol(i);
+ 
+                 // if packet is header, update RPT2 according to protocol
+                 if ( packetClone->IsDvHeader() )
+diff --git a/src/creflector.h b/src/creflector.h
+--- a/src/creflector.h
++++ b/src/creflector.h
+@@ -78,7 +78,7 @@
+     
+     // stream opening & closing
+     CPacketStream *OpenStream(CDvHeaderPacket *, CClient *);
+-    bool CloseStream(CPacketStream *);
++    bool CloseStream(CPacketStream *, const CClient *expectedOwner = nullptr);
+ 
+     // Codec presence accounting (used by OpenStream to decide whether
+     // a local transcode is required to fill missing codecs for the
+diff --git a/src/main.h b/src/main.h
+--- a/src/main.h
++++ b/src/main.h
+@@ -76,14 +76,14 @@
+ //#define DEBUG_NO_G3_ICMP_SOCKET
+ 
+ // reflector ---------------------------------------------------
+-#define NB_OF_MODULES                   13
++#define NB_OF_MODULES                   20
+ //#define NB_OF_MODULES                   NB_MODULES_MAX
+ 
+ // security ----------------------------------------------------
+ #define MAX_REJECT_TRACKERS             4096                                // max tracked IPs for progressive ignore
+ 
+ // protocols ---------------------------------------------------
+-#define NB_OF_PROTOCOLS                 12
++#define NB_OF_PROTOCOLS                 13
+ #define PROTOCOL_ANY                    -1
+ #define PROTOCOL_NONE                   0
+ #define PROTOCOL_DEXTRA                 1
+@@ -98,6 +98,7 @@
+ #define PROTOCOL_M17                    10
+ #define PROTOCOL_NXDN                   11
+ #define PROTOCOL_P25                    12
++#define PROTOCOL_OPENACELP              13
+ 
+ // DExtra - timing matched to ircDDBGateway (10s poll, 60s timeout)
+ #define DEXTRA_PORT                     30001                               // [ini] UDP port to listen on
